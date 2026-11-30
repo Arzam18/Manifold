@@ -1,0 +1,188 @@
+name: Manifold Android ARM64 NEON
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.cargo/config.toml'
+      - '.github/workflows/android.yml'
+      - 'README.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manifold-android-arm64-neon-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_NDK_VERSION: '27.2.12479018'
+  ANDROID_API: '24'
+  NNUE_URL: 'https://github.com/Houijasu/Manifold/releases/download/nnue-e8449b6/manifold-main-e8449b6.nnue'
+  NNUE_SHA256: 'E8449B689E26E40DFD8FAC0423E7825377AFDE8B7D40FC14BFB96DFA32FF908A'
+  NNUE_SIZE: '111261604'
+
+jobs:
+  build-android-arm64:
+    name: Build Manifold 0.0.1 Android ARM64 NEON
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout Manifold source
+        uses: actions/checkout@v4
+
+      - name: Set up pinned Rust toolchain and Android target
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: aarch64-linux-android
+          components: clippy, rustfmt
+
+      - name: Download and verify the pinned NNUE network
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p nets
+          curl --fail --location --retry 3 --retry-all-errors --connect-timeout 20 \
+            "${NNUE_URL}" -o nets/main.nnue
+          printf '%s  %s\n' "${NNUE_SHA256}" nets/main.nnue | sha256sum --check
+          actual_size="$(stat -c '%s' nets/main.nnue)"
+          if [[ "${actual_size}" != "${NNUE_SIZE}" ]]; then
+            echo "NNUE size mismatch: got ${actual_size}, expected ${NNUE_SIZE}" >&2
+            exit 1
+          fi
+          echo "MF_NNUE_TEST_NET=${GITHUB_WORKSPACE}/nets/main.nnue" >> "${GITHUB_ENV}"
+          echo "Verified pinned Manifold NNUE: ${actual_size} bytes"
+
+      - name: Run repository formatting, lint, and host test gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          cargo test -p mf-core --features force-magic
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # The retired SDK package named "tools" is deliberately not requested.
+          packages: platform-tools
+
+      - name: Install Android NDK r27c
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK path was not provided}}"
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "ndk;${ANDROID_NDK_VERSION}"
+          NDK_ROOT="${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}"
+          TOOLCHAIN="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          LINKER="${TOOLCHAIN}/aarch64-linux-android${ANDROID_API}-clang"
+          test -x "${LINKER}"
+          echo "ANDROID_NDK_HOME=${NDK_ROOT}" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${LINKER}" >> "${GITHUB_ENV}"
+
+      - name: Verify the NDK compiler target
+        shell: bash
+        run: |
+          set -euo pipefail
+          CC="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API}-clang"
+          MACROS="$(printf '' | "${CC}" -march=armv8-a+simd -dM -E -x c -)"
+          grep -q '^#define __aarch64__ 1$' <<< "${MACROS}"
+          grep -Eq '^#define __ARM_NEON(_+)? 1$' <<< "${MACROS}"
+          "${CC}" --version | sed -n '1p'
+          echo "Android API ${ANDROID_API}: AArch64 baseline NEON"
+
+      - name: Clippy-check NNUE NEON code and test targets
+        shell: bash
+        env:
+          RUSTFLAGS: >-
+            -C target-cpu=generic
+            -C target-feature=+neon
+        run: |
+          set -euo pipefail
+          cargo clippy --locked -p mf-nnue --all-targets --target aarch64-linux-android -- -D warnings
+
+      - name: Build Manifold Android ARM64 NEON
+        shell: bash
+        env:
+          RUSTFLAGS: >-
+            -C target-cpu=generic
+            -C target-feature=+neon
+            -C link-arg=-Wl,-z,max-page-size=16384
+            -C link-arg=-Wl,-z,common-page-size=16384
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p mf-uci --bin manifold --target aarch64-linux-android
+          test -s target/aarch64-linux-android/release/manifold
+
+      - name: Verify Android ELF, dependencies, and NEON instructions
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          READELF="${TOOLCHAIN}/llvm-readelf"
+          OBJDUMP="${TOOLCHAIN}/llvm-objdump"
+          BIN='target/aarch64-linux-android/release/manifold'
+
+          file "${BIN}"
+          "${READELF}" -h "${BIN}" | tee "${RUNNER_TEMP}/manifold-elf-header.txt"
+          grep -q 'AArch64' "${RUNNER_TEMP}/manifold-elf-header.txt"
+          grep -Eq 'Type:[[:space:]]+DYN' "${RUNNER_TEMP}/manifold-elf-header.txt"
+
+          "${READELF}" -lW "${BIN}" | tee "${RUNNER_TEMP}/manifold-elf-program-headers.txt"
+          grep -Fq '/system/bin/linker64' "${RUNNER_TEMP}/manifold-elf-program-headers.txt"
+          export READELF BIN
+          python3 - <<'PY'
+          import os
+          import subprocess
+
+          text = subprocess.check_output(
+              [os.environ['READELF'], '-lW', os.environ['BIN']], text=True
+          )
+          loads = [
+              line.split()
+              for line in text.splitlines()
+              if line.lstrip().startswith('LOAD ')
+          ]
+          if not loads:
+              raise SystemExit('No PT_LOAD segments found')
+          alignments = [int(fields[-1], 16) for fields in loads]
+          if any(alignment < 0x4000 for alignment in alignments):
+              raise SystemExit(f'PT_LOAD alignment below 16 KiB: {alignments}')
+          print(f'Verified {len(loads)} PT_LOAD segments at 16 KiB or greater')
+          PY
+
+          "${READELF}" -dW "${BIN}" | tee "${RUNNER_TEMP}/manifold-elf-dynamic.txt"
+          if grep -Eiq 'libc\+\+_shared|libstdc\+\+\.so' "${RUNNER_TEMP}/manifold-elf-dynamic.txt"; then
+            echo 'Unexpected shared C++ runtime dependency' >&2
+            exit 1
+          fi
+
+          "${OBJDUMP}" -d "${BIN}" > "${RUNNER_TEMP}/manifold-disassembly.txt"
+          if ! grep -Eiq '\b(add|sub|smax|smin|mul|smull|smull2|umull|smlal|addv)[[:space:]]+[v][0-9]+' "${RUNNER_TEMP}/manifold-disassembly.txt"; then
+            echo 'Expected AArch64 NEON vector instructions were not found' >&2
+            exit 1
+          fi
+          echo 'Verified ARM64 NEON instructions in the Manifold executable'
+
+      - name: Record executable and network checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum target/aarch64-linux-android/release/manifold nets/main.nnue
+
+      - name: Upload engine-only Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Manifold-0.0.1-Android-ARM64-NEON
+          path: target/aarch64-linux-android/release/manifold
+          if-no-files-found: error
+          retention-days: 30

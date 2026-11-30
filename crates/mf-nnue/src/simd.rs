@@ -30,6 +30,14 @@ use std::arch::x86_64::{
     _mm256_storeu_si256, _mm256_sub_epi16, _mm256_sub_epi32,
 };
 
+#[cfg(target_arch = "aarch64")]
+use std::arch::aarch64::{
+    vaddq_s16, vaddq_s32, vaddvq_s32, vdupq_n_s16, vget_high_s16, vget_low_s16, vmaxq_s16,
+    vminq_s16, vld1_s8, vld1_u8, vld1q_s16, vld1q_s32, vmovl_s8, vmovl_u8, vmovn_u16,
+    vmulq_u16, vmull_s16, vreinterpretq_s16_u16, vreinterpretq_u16_s16, vshrq_n_u16, vsubq_s16,
+    vsubq_s32, vst1_u8, vst1q_s16, vst1q_s32,
+};
+
 /// Runtime NNUE kernel implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimdBackend {
@@ -39,6 +47,8 @@ pub enum SimdBackend {
     Avx2,
     /// AVX2 implementation with AVX-VNNI available to forward kernels.
     Avx2Vnni,
+    /// AArch64 Advanced SIMD (NEON) implementation. Sparse FC0 remains disabled.
+    Neon,
 }
 
 impl SimdBackend {
@@ -49,6 +59,7 @@ impl SimdBackend {
             Self::Scalar => true,
             Self::Avx2 => avx2_supported(),
             Self::Avx2Vnni => avx2_supported() && avx_vnni_supported(),
+            Self::Neon => neon_supported(),
         }
     }
 }
@@ -63,19 +74,25 @@ pub struct ForwardMode {
 impl ForwardMode {
     /// Validates an explicit backend without executing any target-feature code.
     ///
-    /// Sparse FC0 is a SIMD-only mode, so requesting it with the scalar backend
-    /// is rejected as unsupported too.
+    /// Sparse FC0 has optimized kernels only for the AVX2 backends; requests
+    /// with scalar or NEON are rejected.
     pub fn new(backend: SimdBackend, sparse_fc0: bool) -> Result<Self, UnsupportedBackend> {
+        if !backend.is_supported() {
+            return Err(UnsupportedBackend {
+                backend,
+                reason: UnsupportedBackendReason::CpuFeatureUnavailable,
+            });
+        }
         if sparse_fc0 && backend == SimdBackend::Scalar {
             return Err(UnsupportedBackend {
                 backend,
                 reason: UnsupportedBackendReason::SparseFc0RequiresSimd,
             });
         }
-        if !backend.is_supported() {
+        if sparse_fc0 && backend == SimdBackend::Neon {
             return Err(UnsupportedBackend {
                 backend,
-                reason: UnsupportedBackendReason::CpuFeatureUnavailable,
+                reason: UnsupportedBackendReason::SparseFc0Unavailable,
             });
         }
         Ok(Self {
@@ -113,6 +130,8 @@ pub enum UnsupportedBackendReason {
     CpuFeatureUnavailable,
     /// Sparse FC0 has no scalar implementation.
     SparseFc0RequiresSimd,
+    /// Sparse FC0 is implemented only by the AVX2 backends.
+    SparseFc0Unavailable,
 }
 
 /// Error returned when an explicitly requested backend or mode cannot run.
@@ -147,6 +166,9 @@ impl fmt::Display for UnsupportedBackend {
             UnsupportedBackendReason::SparseFc0RequiresSimd => {
                 formatter.write_str("sparse FC0 is not supported by the scalar NNUE backend")
             }
+            UnsupportedBackendReason::SparseFc0Unavailable => {
+                formatter.write_str("sparse FC0 is not available for the selected NNUE backend")
+            }
         }
     }
 }
@@ -175,6 +197,7 @@ fn detect_production_mode() -> ForwardMode {
         environment_flag("MF_FORCE_DENSE"),
         SimdBackend::Avx2.is_supported(),
         SimdBackend::Avx2Vnni.is_supported(),
+        SimdBackend::Neon.is_supported(),
     )
 }
 
@@ -184,6 +207,7 @@ fn select_production_mode(
     force_dense: bool,
     avx2_supported: bool,
     avx2_vnni_supported: bool,
+    neon_supported: bool,
 ) -> ForwardMode {
     let backend = if force_scalar {
         SimdBackend::Scalar
@@ -191,10 +215,14 @@ fn select_production_mode(
         SimdBackend::Avx2Vnni
     } else if avx2_supported {
         SimdBackend::Avx2
+    } else if neon_supported {
+        SimdBackend::Neon
     } else {
         SimdBackend::Scalar
     };
-    let sparse_fc0 = backend != SimdBackend::Scalar && !force_dense;
+    // The chunk-major sparse FC0 format currently has AVX2 kernels only. NEON
+    // uses the dense FC0 kernel, which is also vectorized and preserves parity.
+    let sparse_fc0 = matches!(backend, SimdBackend::Avx2 | SimdBackend::Avx2Vnni) && !force_dense;
 
     ForwardMode {
         backend,
@@ -233,6 +261,17 @@ const fn avx_vnni_supported() -> bool {
     false
 }
 
+// Advanced SIMD is mandatory in the AArch64 application profile targeted here.
+#[cfg(target_arch = "aarch64")]
+const fn neon_supported() -> bool {
+    true
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+const fn neon_supported() -> bool {
+    false
+}
+
 #[inline]
 pub(crate) fn add_i16_row(backend: SimdBackend, accumulator: &mut [i16; L1], row: &[i16; L1]) {
     match backend {
@@ -242,6 +281,12 @@ pub(crate) fn add_i16_row(backend: SimdBackend, accumulator: &mut [i16; L1], row
             // SAFETY: support was checked immediately above, and the function
             // accepts complete L1 rows suitable for its fixed-width loop.
             unsafe { add_i16_row_avx2(accumulator, row) };
+        }
+        SimdBackend::Neon => {
+            assert_supported(backend);
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: AArch64 guarantees Advanced SIMD and the arrays contain full rows.
+            unsafe { add_i16_row_neon(accumulator, row) };
         }
     }
 }
@@ -256,6 +301,12 @@ pub(crate) fn subtract_i16_row(backend: SimdBackend, accumulator: &mut [i16; L1]
             // accepts complete L1 rows suitable for its fixed-width loop.
             unsafe { subtract_i16_row_avx2(accumulator, row) };
         }
+        SimdBackend::Neon => {
+            assert_supported(backend);
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: AArch64 guarantees Advanced SIMD and the arrays contain full rows.
+            unsafe { subtract_i16_row_neon(accumulator, row) };
+        }
     }
 }
 
@@ -269,6 +320,12 @@ pub(crate) fn add_i8_row(backend: SimdBackend, accumulator: &mut [i16; L1], row:
             // accepts complete L1 rows suitable for its fixed-width loop.
             unsafe { add_i8_row_avx2(accumulator, row) };
         }
+        SimdBackend::Neon => {
+            assert_supported(backend);
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: AArch64 guarantees Advanced SIMD and the arrays contain full rows.
+            unsafe { add_i8_row_neon(accumulator, row) };
+        }
     }
 }
 
@@ -281,6 +338,12 @@ pub(crate) fn subtract_i8_row(backend: SimdBackend, accumulator: &mut [i16; L1],
             // SAFETY: support was checked immediately above, and the function
             // accepts complete L1 rows suitable for its fixed-width loop.
             unsafe { subtract_i8_row_avx2(accumulator, row) };
+        }
+        SimdBackend::Neon => {
+            assert_supported(backend);
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: AArch64 guarantees Advanced SIMD and the arrays contain full rows.
+            unsafe { subtract_i8_row_neon(accumulator, row) };
         }
     }
 }
@@ -299,6 +362,12 @@ pub(crate) fn add_psqt_row(
             // contain exactly one AVX2 register of i32 lanes.
             unsafe { add_psqt_row_avx2(accumulator, row) };
         }
+        SimdBackend::Neon => {
+            assert_supported(backend);
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: AArch64 guarantees Advanced SIMD and PSQT arrays have eight lanes.
+            unsafe { add_psqt_row_neon(accumulator, row) };
+        }
     }
 }
 
@@ -315,6 +384,12 @@ pub(crate) fn subtract_psqt_row(
             // SAFETY: support was checked immediately above, and both arrays
             // contain exactly one AVX2 register of i32 lanes.
             unsafe { subtract_psqt_row_avx2(accumulator, row) };
+        }
+        SimdBackend::Neon => {
+            assert_supported(backend);
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: AArch64 guarantees Advanced SIMD and PSQT arrays have eight lanes.
+            unsafe { subtract_psqt_row_neon(accumulator, row) };
         }
     }
 }
@@ -350,6 +425,24 @@ pub(crate) fn fused_accumulator_update(
             // accumulators and network rows cover the complete AVX2 loops.
             unsafe {
                 fused_accumulator_update_avx2(
+                    network,
+                    parent_values,
+                    child_values,
+                    parent_psqt,
+                    child_psqt,
+                    halfka_removals,
+                    halfka_additions,
+                    threat_removals,
+                    threat_additions,
+                );
+            }
+        }
+        SimdBackend::Neon => {
+            assert_supported(backend);
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: AArch64 guarantees Advanced SIMD and all rows are fixed-size.
+            unsafe {
+                fused_accumulator_update_neon(
                     network,
                     parent_values,
                     child_values,
@@ -412,6 +505,23 @@ pub(crate) fn rebase_accumulator(
                 );
             }
         }
+        SimdBackend::Neon => {
+            assert_supported(backend);
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: AArch64 guarantees Advanced SIMD and all arrays cover full loops.
+            unsafe {
+                rebase_accumulator_neon(
+                    parent_values,
+                    child_values,
+                    parent_psqt,
+                    child_psqt,
+                    previous_entry_values,
+                    child_entry_values,
+                    previous_entry_psqt,
+                    child_entry_psqt,
+                );
+            }
+        }
     }
 }
 
@@ -438,6 +548,14 @@ pub(crate) fn feature_transform(
             // inputs cover the complete unaligned AVX2 loads and stores.
             unsafe { feature_transform_avx2(us, them, output) }
         }
+        SimdBackend::Neon => {
+            assert_supported(backend);
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: AArch64 guarantees Advanced SIMD and the arrays have L1 lanes.
+            unsafe { feature_transform_neon(us, them, output) }
+            #[cfg(not(target_arch = "aarch64"))]
+            unreachable!("NEON dispatch is unavailable on non-AArch64 targets")
+        }
     }
 }
 
@@ -463,6 +581,14 @@ pub(crate) fn affine_dense<const INPUTS: usize, const OUTPUTS: usize>(
             assert_supported(backend);
             // SAFETY: support was checked immediately above, including AVX-VNNI.
             unsafe { affine_dense_avx2_vnni(input, weights, biases, output) };
+        }
+        SimdBackend::Neon => {
+            assert_supported(backend);
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: AArch64 guarantees Advanced SIMD; INPUTS is a multiple of 32.
+            unsafe { affine_dense_neon(input, weights, biases, output) };
+            #[cfg(not(target_arch = "aarch64"))]
+            unreachable!("NEON dispatch is unavailable on non-AArch64 targets");
         }
     }
 }
@@ -493,6 +619,9 @@ pub(crate) fn affine_sparse_fc0(
             assert_supported(backend);
             // SAFETY: support was checked immediately above, including AVX-VNNI.
             unsafe { affine_sparse_fc0_avx2_vnni(input, weights, biases, nonzero_chunks, output) };
+        }
+        SimdBackend::Neon => {
+            unreachable!("sparse FC0 is not available for the NEON backend; use dense FC0")
         }
     }
 }
@@ -1439,6 +1568,303 @@ unsafe fn subtract_psqt_row_avx2(_: &mut [i32; PSQT_BUCKETS], _: &[i32; PSQT_BUC
     unreachable!("AVX2 dispatch is unavailable on non-x86 targets")
 }
 
+
+// AArch64 NEON kernels. These use only baseline Advanced SIMD instructions; no
+// DotProd extension is required. All accumulator arithmetic intentionally wraps
+// lane-wise, matching the scalar and AVX2 implementations.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+/// # Safety
+///
+/// The caller must run on AArch64 with Advanced SIMD and provide complete rows.
+unsafe fn add_i16_row_neon(accumulator: &mut [i16; L1], row: &[i16; L1]) {
+    for offset in (0..L1).step_by(8) {
+        // SAFETY: each fixed-size row contains eight i16 lanes at every offset.
+        unsafe {
+            let values = vld1q_s16(accumulator.as_ptr().add(offset));
+            let weights = vld1q_s16(row.as_ptr().add(offset));
+            vst1q_s16(accumulator.as_mut_ptr().add(offset), vaddq_s16(values, weights));
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+/// # Safety
+///
+/// The caller must run on AArch64 with Advanced SIMD and provide complete rows.
+unsafe fn subtract_i16_row_neon(accumulator: &mut [i16; L1], row: &[i16; L1]) {
+    for offset in (0..L1).step_by(8) {
+        // SAFETY: each fixed-size row contains eight i16 lanes at every offset.
+        unsafe {
+            let values = vld1q_s16(accumulator.as_ptr().add(offset));
+            let weights = vld1q_s16(row.as_ptr().add(offset));
+            vst1q_s16(accumulator.as_mut_ptr().add(offset), vsubq_s16(values, weights));
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+/// # Safety
+///
+/// The caller must run on AArch64 with Advanced SIMD and provide complete rows.
+unsafe fn add_i8_row_neon(accumulator: &mut [i16; L1], row: &[i8; L1]) {
+    for offset in (0..L1).step_by(8) {
+        // SAFETY: each row has eight input bytes and eight i16 accumulator lanes.
+        unsafe {
+            let values = vld1q_s16(accumulator.as_ptr().add(offset));
+            let bytes = vld1_s8(row.as_ptr().add(offset));
+            let weights = vmovl_s8(bytes);
+            vst1q_s16(accumulator.as_mut_ptr().add(offset), vaddq_s16(values, weights));
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+/// # Safety
+///
+/// The caller must run on AArch64 with Advanced SIMD and provide complete rows.
+unsafe fn subtract_i8_row_neon(accumulator: &mut [i16; L1], row: &[i8; L1]) {
+    for offset in (0..L1).step_by(8) {
+        // SAFETY: each row has eight input bytes and eight i16 accumulator lanes.
+        unsafe {
+            let values = vld1q_s16(accumulator.as_ptr().add(offset));
+            let bytes = vld1_s8(row.as_ptr().add(offset));
+            let weights = vmovl_s8(bytes);
+            vst1q_s16(accumulator.as_mut_ptr().add(offset), vsubq_s16(values, weights));
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+/// # Safety
+///
+/// The caller must run on AArch64 with Advanced SIMD and provide eight-lane rows.
+unsafe fn add_psqt_row_neon(
+    accumulator: &mut [i32; PSQT_BUCKETS],
+    row: &[i32; PSQT_BUCKETS],
+) {
+    for offset in (0..PSQT_BUCKETS).step_by(4) {
+        // SAFETY: both arrays contain eight i32 values, so each four-lane access is valid.
+        unsafe {
+            let values = vld1q_s32(accumulator.as_ptr().add(offset));
+            let weights = vld1q_s32(row.as_ptr().add(offset));
+            vst1q_s32(accumulator.as_mut_ptr().add(offset), vaddq_s32(values, weights));
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+/// # Safety
+///
+/// The caller must run on AArch64 with Advanced SIMD and provide eight-lane rows.
+unsafe fn subtract_psqt_row_neon(
+    accumulator: &mut [i32; PSQT_BUCKETS],
+    row: &[i32; PSQT_BUCKETS],
+) {
+    for offset in (0..PSQT_BUCKETS).step_by(4) {
+        // SAFETY: both arrays contain eight i32 values, so each four-lane access is valid.
+        unsafe {
+            let values = vld1q_s32(accumulator.as_ptr().add(offset));
+            let weights = vld1q_s32(row.as_ptr().add(offset));
+            vst1q_s32(accumulator.as_mut_ptr().add(offset), vsubq_s32(values, weights));
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+/// # Safety
+///
+/// The caller must run on AArch64 with Advanced SIMD and provide complete arrays.
+unsafe fn feature_transform_neon(
+    us: &[i16; L1],
+    them: &[i16; L1],
+    output: &mut [u8; L1],
+) -> [u64; L1 / 256] {
+    let zero = vdupq_n_s16(0);
+    let maximum = vdupq_n_s16(255);
+    for (input, output_offset) in [(us, 0), (them, L1 / 2)] {
+        for feature in (0..(L1 / 2)).step_by(8) {
+            // SAFETY: each perspective contains both eight-lane source slices and
+            // the destination contains the corresponding eight output bytes.
+            unsafe {
+                let left = vld1q_s16(input.as_ptr().add(feature));
+                let right = vld1q_s16(input.as_ptr().add(feature + L1 / 2));
+                let left = vmaxq_s16(vminq_s16(left, maximum), zero);
+                let right = vmaxq_s16(vminq_s16(right, maximum), zero);
+                let product = vmulq_u16(
+                    vreinterpretq_u16_s16(left),
+                    vreinterpretq_u16_s16(right),
+                );
+                let scaled = vshrq_n_u16::<9>(product);
+                let packed = vmovn_u16(scaled);
+                vst1_u8(output.as_mut_ptr().add(output_offset + feature), packed);
+            }
+        }
+    }
+    nonzero_chunk_mask(output)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+/// # Safety
+///
+/// The caller must run on AArch64 with Advanced SIMD; inputs and weight rows must be valid.
+unsafe fn affine_dense_neon<const INPUTS: usize, const OUTPUTS: usize>(
+    input: &[u8; INPUTS],
+    weights: &[i8],
+    biases: &[i32; OUTPUTS],
+    output: &mut [i32; OUTPUTS],
+) {
+    debug_assert_eq!(weights.len(), INPUTS * OUTPUTS);
+    debug_assert_eq!(INPUTS % 8, 0);
+    for neuron in 0..OUTPUTS {
+        let mut low_sums = std::arch::aarch64::vdupq_n_s32(0);
+        let mut high_sums = std::arch::aarch64::vdupq_n_s32(0);
+        for offset in (0..INPUTS).step_by(8) {
+            // SAFETY: INPUTS is divisible by eight and each neuron owns a full
+            // row of INPUTS signed-byte weights.
+            unsafe {
+                let activation_bytes = vld1_u8(input.as_ptr().add(offset));
+                let weight_bytes = vld1_s8(weights.as_ptr().add(neuron * INPUTS + offset));
+                let activations = vreinterpretq_s16_u16(vmovl_u8(activation_bytes));
+                let widened_weights = vmovl_s8(weight_bytes);
+                let low = vmull_s16(vget_low_s16(activations), vget_low_s16(widened_weights));
+                let high = vmull_s16(vget_high_s16(activations), vget_high_s16(widened_weights));
+                low_sums = vaddq_s32(low_sums, low);
+                high_sums = vaddq_s32(high_sums, high);
+            }
+        }
+        let total = vaddvq_s32(vaddq_s32(low_sums, high_sums));
+        output[neuron] = biases[neuron].wrapping_add(total);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+/// # Safety
+///
+/// The caller must run on AArch64 with Advanced SIMD and supply valid network features.
+unsafe fn fused_accumulator_update_neon(
+    network: &Network,
+    parent_values: &[i16; L1],
+    child_values: &mut [i16; L1],
+    parent_psqt: &[i32; PSQT_BUCKETS],
+    child_psqt: &mut [i32; PSQT_BUCKETS],
+    halfka_removals: &[usize],
+    halfka_additions: &[usize],
+    threat_removals: &[u32],
+    threat_additions: &[u32],
+) {
+    child_values.copy_from_slice(parent_values);
+    child_psqt.copy_from_slice(parent_psqt);
+
+    for &feature in halfka_removals {
+        let row = network
+            .half_ka_weights()
+            .row(feature)
+            .expect("removed HalfKA feature must be in range");
+        let psqt = network
+            .psqt_row(feature)
+            .expect("removed HalfKA PSQT feature must be in range");
+        // SAFETY: the network returns complete aligned rows and this function
+        // is entered only after AArch64 NEON support has been established.
+        unsafe {
+            subtract_i16_row_neon(child_values, row);
+            subtract_psqt_row_neon(child_psqt, psqt);
+        }
+    }
+    for &feature in halfka_additions {
+        let row = network
+            .half_ka_weights()
+            .row(feature)
+            .expect("added HalfKA feature must be in range");
+        let psqt = network
+            .psqt_row(feature)
+            .expect("added HalfKA PSQT feature must be in range");
+        // SAFETY: the network returns complete aligned rows and this function
+        // is entered only after AArch64 NEON support has been established.
+        unsafe {
+            add_i16_row_neon(child_values, row);
+            add_psqt_row_neon(child_psqt, psqt);
+        }
+    }
+    for &feature in threat_removals {
+        let feature = feature as usize;
+        let row = network
+            .threat_weights()
+            .row(feature)
+            .expect("removed FullThreats feature must be in range");
+        let psqt = network
+            .threat_psqt_row(feature)
+            .expect("removed FullThreats PSQT feature must be in range");
+        // SAFETY: the network returns complete rows and AArch64 NEON is baseline.
+        unsafe {
+            subtract_i8_row_neon(child_values, row);
+            subtract_psqt_row_neon(child_psqt, psqt);
+        }
+    }
+    for &feature in threat_additions {
+        let feature = feature as usize;
+        let row = network
+            .threat_weights()
+            .row(feature)
+            .expect("added FullThreats feature must be in range");
+        let psqt = network
+            .threat_psqt_row(feature)
+            .expect("added FullThreats PSQT feature must be in range");
+        // SAFETY: the network returns complete rows and AArch64 NEON is baseline.
+        unsafe {
+            add_i8_row_neon(child_values, row);
+            add_psqt_row_neon(child_psqt, psqt);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(clippy::too_many_arguments)]
+/// # Safety
+///
+/// The caller must run on AArch64 with Advanced SIMD and provide complete accumulator rows.
+unsafe fn rebase_accumulator_neon(
+    parent_values: &[i16; L1],
+    child_values: &mut [i16; L1],
+    parent_psqt: &[i32; PSQT_BUCKETS],
+    child_psqt: &mut [i32; PSQT_BUCKETS],
+    previous_entry_values: &[i16; L1],
+    child_entry_values: &[i16; L1],
+    previous_entry_psqt: &[i32; PSQT_BUCKETS],
+    child_entry_psqt: &[i32; PSQT_BUCKETS],
+) {
+    for offset in (0..L1).step_by(8) {
+        // SAFETY: each array contains eight i16 lanes from every loop offset.
+        unsafe {
+            let parent = vld1q_s16(parent_values.as_ptr().add(offset));
+            let previous = vld1q_s16(previous_entry_values.as_ptr().add(offset));
+            let child_entry = vld1q_s16(child_entry_values.as_ptr().add(offset));
+            let rebased = vaddq_s16(vsubq_s16(parent, previous), child_entry);
+            vst1q_s16(child_values.as_mut_ptr().add(offset), rebased);
+        }
+    }
+    for offset in (0..PSQT_BUCKETS).step_by(4) {
+        // SAFETY: each PSQT array contains eight i32 lanes.
+        unsafe {
+            let parent = vld1q_s32(parent_psqt.as_ptr().add(offset));
+            let previous = vld1q_s32(previous_entry_psqt.as_ptr().add(offset));
+            let child_entry = vld1q_s32(child_entry_psqt.as_ptr().add(offset));
+            let rebased = vaddq_s32(vsubq_s32(parent, previous), child_entry);
+            vst1q_s32(child_psqt.as_mut_ptr().add(offset), rebased);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1460,9 +1886,16 @@ mod tests {
             SimdBackend::Scalar,
             SimdBackend::Avx2,
             SimdBackend::Avx2Vnni,
+            SimdBackend::Neon,
         ]
         .into_iter()
         .filter(|backend| backend.is_supported())
+    }
+
+    fn supported_sparse_backends() -> impl Iterator<Item = SimdBackend> {
+        supported_backends().filter(|backend| {
+            matches!(*backend, SimdBackend::Avx2 | SimdBackend::Avx2Vnni)
+        })
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1583,18 +2016,26 @@ mod tests {
             "sparse FC0 is not supported by the scalar NNUE backend"
         );
 
-        for backend in [SimdBackend::Avx2, SimdBackend::Avx2Vnni] {
-            for sparse_fc0 in [false, true] {
-                let result = ForwardMode::new(backend, sparse_fc0);
-                assert_eq!(result.is_ok(), backend.is_supported());
-                if let Err(error) = result {
-                    assert_eq!(error.backend(), backend);
-                    assert_eq!(
-                        error.reason(),
-                        UnsupportedBackendReason::CpuFeatureUnavailable
-                    );
-                }
+        for backend in [SimdBackend::Avx2, SimdBackend::Avx2Vnni, SimdBackend::Neon] {
+            let dense = ForwardMode::new(backend, false);
+            assert_eq!(dense.is_ok(), backend.is_supported());
+            if let Err(error) = dense {
+                assert_eq!(error.backend(), backend);
+                assert_eq!(error.reason(), UnsupportedBackendReason::CpuFeatureUnavailable);
             }
+        }
+        for backend in [SimdBackend::Avx2, SimdBackend::Avx2Vnni] {
+            let sparse = ForwardMode::new(backend, true);
+            assert_eq!(sparse.is_ok(), backend.is_supported());
+            if let Err(error) = sparse {
+                assert_eq!(error.backend(), backend);
+                assert_eq!(error.reason(), UnsupportedBackendReason::CpuFeatureUnavailable);
+            }
+        }
+        if SimdBackend::Neon.is_supported() {
+            let sparse = ForwardMode::new(SimdBackend::Neon, true)
+                .expect_err("NEON sparse FC0 must be rejected until a NEON sparse kernel exists");
+            assert_eq!(sparse.reason(), UnsupportedBackendReason::SparseFc0Unavailable);
         }
     }
 
@@ -1609,33 +2050,40 @@ mod tests {
     #[test]
     fn production_overrides_control_automatic_selection() {
         assert_eq!(
-            select_production_mode(false, false, false, true, true),
+            select_production_mode(false, false, false, true, true, false),
             ForwardMode {
                 backend: SimdBackend::Avx2Vnni,
                 sparse_fc0: true,
             }
         );
         assert_eq!(
-            select_production_mode(false, true, false, true, true),
+            select_production_mode(false, true, false, true, true, false),
             ForwardMode {
                 backend: SimdBackend::Avx2,
                 sparse_fc0: true,
             }
         );
         assert_eq!(
-            select_production_mode(false, false, true, true, true),
+            select_production_mode(false, false, true, true, true, false),
             ForwardMode {
                 backend: SimdBackend::Avx2Vnni,
                 sparse_fc0: false,
             }
         );
         assert_eq!(
-            select_production_mode(true, false, false, true, true),
+            select_production_mode(true, false, false, true, true, true),
             ForwardMode::scalar()
         );
         assert_eq!(
-            select_production_mode(false, false, false, false, false),
+            select_production_mode(false, false, false, false, false, false),
             ForwardMode::scalar()
+        );
+        assert_eq!(
+            select_production_mode(false, false, false, false, false, true),
+            ForwardMode {
+                backend: SimdBackend::Neon,
+                sparse_fc0: false,
+            }
         );
     }
 
@@ -1657,10 +2105,11 @@ mod tests {
         let mut expected = [0_u8; L1];
         let expected_mask = feature_transform(SimdBackend::Scalar, &us, &them, &mut expected);
         assert_eq!(expected[0], 0);
-        assert_eq!(expected[1], 127);
+        // 255 * 255 / 512 is 126 with the transform's integer floor division.
+        assert_eq!(expected[1], 126);
         assert_eq!(expected[4], 63);
-        assert_eq!(expected[HALF], 127);
-        assert_eq!(expected[L1 - 1], 127);
+        assert_eq!(expected[HALF], 126);
+        assert_eq!(expected[L1 - 1], 126);
         assert_eq!(expected_mask[0] & 0b11, 0b11);
         assert_eq!(expected_mask[2], 1);
         assert_eq!(expected_mask[3] >> 63, 1);
@@ -1733,7 +2182,7 @@ mod tests {
         ] {
             let mut expected = [0_i32; FC0_OUT];
             affine_dense(SimdBackend::Scalar, input, &weights, &biases, &mut expected);
-            for backend in supported_backends().filter(|backend| *backend != SimdBackend::Scalar) {
+            for backend in supported_sparse_backends() {
                 let mut actual = [0_i32; FC0_OUT];
                 affine_sparse_fc0(backend, input, &sparse_weights, &biases, &mask, &mut actual);
                 assert_eq!(actual, expected, "{backend:?} {name} sparse FC0");

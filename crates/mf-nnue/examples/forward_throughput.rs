@@ -71,10 +71,12 @@ fn main() {
 
 fn supported_modes() -> Vec<ForwardMode> {
     let mut modes = vec![ForwardMode::scalar()];
-    for backend in [SimdBackend::Avx2, SimdBackend::Avx2Vnni] {
+    for backend in [SimdBackend::Avx2, SimdBackend::Avx2Vnni, SimdBackend::Neon] {
         if backend.is_supported() {
             modes.push(ForwardMode::new(backend, false).expect("backend is supported"));
-            modes.push(ForwardMode::new(backend, true).expect("backend is supported"));
+            if matches!(backend, SimdBackend::Avx2 | SimdBackend::Avx2Vnni) {
+                modes.push(ForwardMode::new(backend, true).expect("sparse backend is supported"));
+            }
         }
     }
     modes

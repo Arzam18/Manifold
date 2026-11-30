@@ -2126,7 +2126,7 @@ mod tests {
         us[0] = -1;
         us[HALF] = 255;
         us[1] = 256;
-        us[HALF + 1] = 256;
+        us[HALF + 1] = 255;
         us[4] = 128;
         us[HALF + 4] = 255;
         them[0] = 255;
@@ -2137,11 +2137,11 @@ mod tests {
         let mut expected = [0_u8; L1];
         let expected_mask = feature_transform(SimdBackend::Scalar, &us, &them, &mut expected);
         assert_eq!(expected[0], 0);
-        // 255 * 255 / 512 is 126 with the transform's integer floor division.
-        assert_eq!(expected[1], 126);
+        // The first operand clips from 256 to 255, so 255 * 255 / 512 is 127.
+        assert_eq!(expected[1], 127);
         assert_eq!(expected[4], 63);
-        assert_eq!(expected[HALF], 126);
-        assert_eq!(expected[L1 - 1], 126);
+        assert_eq!(expected[HALF], 127);
+        assert_eq!(expected[L1 - 1], 127);
         assert_eq!(expected_mask[0] & 0b11, 0b11);
         assert_eq!(expected_mask[2], 1);
         assert_eq!(expected_mask[3] >> 63, 1);

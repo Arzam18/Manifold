@@ -30,7 +30,7 @@ fn local_network() -> Option<Network> {
 
 fn supported_backends() -> Vec<SimdBackend> {
     let mut backends = vec![SimdBackend::Scalar];
-    for backend in [SimdBackend::Avx2, SimdBackend::Avx2Vnni] {
+    for backend in [SimdBackend::Avx2, SimdBackend::Avx2Vnni, SimdBackend::Neon] {
         if backend.is_supported() {
             backends.push(backend);
         }
@@ -40,10 +40,12 @@ fn supported_backends() -> Vec<SimdBackend> {
 
 fn supported_forward_modes() -> Vec<ForwardMode> {
     let mut modes = vec![ForwardMode::scalar()];
-    for backend in [SimdBackend::Avx2, SimdBackend::Avx2Vnni] {
+    for backend in [SimdBackend::Avx2, SimdBackend::Avx2Vnni, SimdBackend::Neon] {
         if backend.is_supported() {
             modes.push(ForwardMode::new(backend, false).expect("backend is supported"));
-            modes.push(ForwardMode::new(backend, true).expect("backend is supported"));
+            if matches!(backend, SimdBackend::Avx2 | SimdBackend::Avx2Vnni) {
+                modes.push(ForwardMode::new(backend, true).expect("sparse backend is supported"));
+            }
         }
     }
     modes
@@ -54,15 +56,22 @@ fn explicit_backend_selection_reports_unsupported_backends_safely() {
     assert_eq!(ForwardMode::scalar().backend(), SimdBackend::Scalar);
     assert!(!ForwardMode::scalar().sparse_fc0());
 
-    for backend in [SimdBackend::Avx2, SimdBackend::Avx2Vnni] {
+    for backend in [SimdBackend::Avx2, SimdBackend::Avx2Vnni, SimdBackend::Neon] {
         assert_eq!(
             ForwardMode::new(backend, false).is_ok(),
             backend.is_supported()
         );
+    }
+    for backend in [SimdBackend::Avx2, SimdBackend::Avx2Vnni] {
         assert_eq!(
             ForwardMode::new(backend, true).is_ok(),
             backend.is_supported()
         );
+    }
+    if SimdBackend::Neon.is_supported() {
+        let sparse_neon = ForwardMode::new(SimdBackend::Neon, true)
+            .expect_err("NEON currently uses dense FC0");
+        assert_eq!(sparse_neon.reason(), UnsupportedBackendReason::SparseFc0Unavailable);
     }
     let sparse_scalar =
         ForwardMode::new(SimdBackend::Scalar, true).expect_err("scalar sparse mode must fail");

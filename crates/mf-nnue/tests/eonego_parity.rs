@@ -166,16 +166,18 @@ fn manifold_matches_eonego_on_10k_reference_positions() {
         SimdBackend::Scalar,
         SimdBackend::Avx2,
         SimdBackend::Avx2Vnni,
+        SimdBackend::Neon,
     ] {
         if !backend.is_supported() {
             eprintln!("10k Eonego parity gate: skipping unsupported {backend:?}");
             continue;
         }
-        let sparse_choices: &[bool] = if backend == SimdBackend::Scalar {
-            &[false]
-        } else {
-            &[false, true]
-        };
+        let sparse_choices: &[bool] =
+            if matches!(backend, SimdBackend::Avx2 | SimdBackend::Avx2Vnni) {
+                &[false, true]
+            } else {
+                &[false]
+            };
         for &sparse_fc0 in sparse_choices {
             let mode = ForwardMode::new(backend, sparse_fc0).expect("backend is supported");
             let started = Instant::now();

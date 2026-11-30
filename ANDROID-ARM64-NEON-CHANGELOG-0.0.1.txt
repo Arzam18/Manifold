@@ -1,0 +1,23 @@
+Manifold 0.0.1 Android ARM64 NEON adaptation
+
+Added:
+- First-class AArch64 NEON NNUE backend and production dispatch.
+- NEON kernels for i16/i8 accumulator rows, PSQT rows, fused updates, rebase,
+  feature transform, and dense affine layers.
+- Explicit guard that keeps AVX2-only sparse FC0 disabled on NEON.
+- Backend parity and mode-selection coverage in NNUE tests/examples.
+- Corrected stale feature-transform edge-test expectations to match the existing
+  floor-division result (126 rather than 127); engine runtime arithmetic is unchanged.
+- Android NDK r27c / API 24 workflow with embedded network checksum verification,
+  AArch64 ELF and 16 KiB alignment checks, and emitted-NEON inspection.
+
+Preserved:
+- Existing x86 AVX2 and AVX-VNNI kernels and automatic selection.
+- Scalar fallback for all targets.
+- Search, move generation, UCI protocol, network format/weights, and chess behavior.
+- Existing Windows portable build configuration.
+
+Not locally verified:
+- Rust compilation/formatting/Clippy/unit test execution (Rust toolchain unavailable
+  in the preparation environment).
+- Android NDK link, generated ELF, runtime, NPS, and playing strength.

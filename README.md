@@ -21,6 +21,24 @@ This produces the fastest binary for the build machine at `target/release/manifo
 (`manifold.exe` on Windows). `.cargo/config.toml` sets `target-cpu=native`, so this
 artifact can use BMI2 and other local CPU features and may not run on older CPUs.
 
+
+## Android ARM64 NEON
+
+The NNUE crate has a baseline AArch64 Advanced SIMD backend. On Android ARM64 and
+Apple Silicon, automatic dispatch selects this NEON implementation when the x86
+AVX2 backends are unavailable. The NEON path uses dense FC0; the existing sparse
+FC0 format remains an AVX2-only optimization. Search, evaluation semantics, and
+network format are shared across architectures.
+
+The Android GitHub Actions workflow builds the standalone `manifold` UCI executable
+for `aarch64-linux-android` with NDK r27c, API 24, baseline ARMv8-A NEON, PIE, and
+16 KiB ELF segment alignment. It embeds the pinned network described below, so the
+artifact does not need a separate `.nnue` file. Run **Actions → Manifold Android
+ARM64 NEON → Run workflow** to produce the engine-only artifact.
+
+The same AArch64 NEON backend is selected automatically by a native Apple Silicon
+build. The x86 AVX2/AVX-VNNI paths and Windows portable-build behavior are unchanged.
+
 For a verified baseline x86-64 Windows build:
 
 ```powershell

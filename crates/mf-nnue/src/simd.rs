@@ -1038,6 +1038,7 @@ unsafe fn horizontal_sum_four_avx2(sums: [__m256i; 4]) -> __m128i {
     )
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[inline]
 const fn compress_dword_nonzero_bits(byte_bits: u32) -> u8 {
     let mut bits = byte_bits;

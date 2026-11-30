@@ -816,17 +816,13 @@ fn prefetch_threat_rows(network: &Network, features: &[u32]) {
 }
 
 /// Issues one T0 prefetch hint for the cache line starting at `address`.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn prefetch_t0(address: *const u8) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        // SAFETY: `_mm_prefetch` only issues a hardware hint; the address is
-        // never dereferenced by Rust.
-        unsafe { _mm_prefetch::<_MM_HINT_T0>(address.cast()) };
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = address;
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    // SAFETY: `_mm_prefetch` only issues a hardware hint; the address is
+    // never dereferenced by Rust.
+    unsafe { _mm_prefetch::<_MM_HINT_T0>(address.cast()) };
 }
 
 /// `prefetch_threat_rows` for `usize` feature indices, also covering the PSQT rows.

@@ -69,9 +69,12 @@ fn explicit_backend_selection_reports_unsupported_backends_safely() {
         );
     }
     if SimdBackend::Neon.is_supported() {
-        let sparse_neon = ForwardMode::new(SimdBackend::Neon, true)
-            .expect_err("NEON currently uses dense FC0");
-        assert_eq!(sparse_neon.reason(), UnsupportedBackendReason::SparseFc0Unavailable);
+        let sparse_neon =
+            ForwardMode::new(SimdBackend::Neon, true).expect_err("NEON currently uses dense FC0");
+        assert_eq!(
+            sparse_neon.reason(),
+            UnsupportedBackendReason::SparseFc0Unavailable
+        );
     }
     let sparse_scalar =
         ForwardMode::new(SimdBackend::Scalar, true).expect_err("scalar sparse mode must fail");
